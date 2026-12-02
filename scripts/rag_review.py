@@ -268,20 +268,22 @@ def review_lists(summary: dict[int, dict], ledger_decisions: dict[int, dict], pu
     return lists
 
 
-def published_state(folder: Path, doc_id: str, fingerprint: str) -> int:
-    """その wiki の索引で公開している確認の版。文書が索引にないか、方針の違う索引なら止まる。"""
+def published_state(folder: Path, doc_id: str, fingerprint: str) -> tuple[int, str | None]:
+    """その wiki の索引で公開している確認の版と、抽出に使った OCR 方針を返す。"""
     catalog = Path(folder) / "catalog.sqlite"
     row = None
     if catalog.exists():
         with closing(sqlite3.connect(catalog, timeout=15)) as db:
             columns = {item[1] for item in db.execute("PRAGMA table_info(documents)")}
             if "review_version" in columns:
-                row = db.execute("SELECT review_version,fingerprint FROM documents WHERE doc_id=?", (doc_id,)).fetchone()
+                mode = "ocr_mode" if "ocr_mode" in columns else "NULL"
+                row = db.execute(f"SELECT review_version,fingerprint,{mode} FROM documents WHERE doc_id=?",
+                                 (doc_id,)).fetchone()
     if row is None:
         raise ValueError("この wiki の索引に、指定の PDF がありません。PDF を取り込んでください。")
     if row[1] != fingerprint:
         raise ValueError("索引の方針が今の設定と違います。PDF を取り込み直してから確かめてください。")
-    return int(row[0])
+    return int(row[0]), row[2]
 
 
 def ocr_pages(config, doc_id: str) -> dict[int, dict]:
@@ -299,7 +301,8 @@ def page_detail(config, wiki: str, doc_id: str, page: int) -> dict:
     """ocr_page_detail の結果。OCR の本文は共有の抽出の結果から返すので、直したり却下したりしたあとでも元の本文が分かる。"""
     from rag_pdf import OcrStore
     folder = config.workspace(wiki)
-    published = published_state(folder, doc_id, config.fingerprint)
+    published, mode = published_state(folder, doc_id, config.fingerprint)
+    config = config.with_ocr_mode(mode)
     entry = ocr_pages(config, doc_id).get(int(page))
     if entry is None:
         raise ValueError(f"{page} ページ目は、この PDF の OCR したページではありません。")
@@ -329,7 +332,8 @@ def page_detail(config, wiki: str, doc_id: str, page: int) -> dict:
 def decide(config, wiki: str, doc_id: str, base_version: int, items: list[dict]) -> int:
     """decide_ocr_pages の本体。台帳の版を返す。作り直しのジョブの登録は呼ぶ側が行う。"""
     folder = config.workspace(wiki)
-    published_state(folder, doc_id, config.fingerprint)
+    _, mode = published_state(folder, doc_id, config.fingerprint)
+    config = config.with_ocr_mode(mode)
     current = {page: entry["ocr_sha256"] for page, entry in ocr_pages(config, doc_id).items()}
     return Ledger(folder).decide(doc_id, base_version, items, current, wiki=str(Path(wiki).expanduser().resolve()))
 
@@ -342,8 +346,9 @@ def published_documents(folder: Path) -> dict[str, dict]:
     with closing(sqlite3.connect(catalog, timeout=15)) as db:
         columns = {item[1] for item in db.execute("PRAGMA table_info(documents)")}
         version = "review_version" if "review_version" in columns else "0"
-        return {row[0]: {"generation": row[1], "review_version": int(row[2])}
-                for row in db.execute(f"SELECT doc_id,generation,{version} FROM documents")}
+        mode = "ocr_mode" if "ocr_mode" in columns else "NULL"
+        return {row[0]: {"generation": row[1], "review_version": int(row[2]), "ocr_mode": row[3]}
+                for row in db.execute(f"SELECT doc_id,generation,{version},{mode} FROM documents")}
 
 
 def pending_rebuilds(data_dir: Path, fingerprint: str | None = None) -> list[tuple[str, str, int]]:

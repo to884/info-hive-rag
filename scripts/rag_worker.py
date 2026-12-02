@@ -237,7 +237,7 @@ def process_job(jobs: Jobs, owner: str, job: dict, engine) -> None:
             raise ValueError("登録後に PDF が変わりました。新しいジョブで取り込んでください。")
         result = engine.ingest_pdf(job["wiki"], job["source"], job["source_page"], job["title"],
             progress=progress, before_publish=publish,
-            expected=(job["dev"], job["ino"], job["size"], job["mtime_ns"]))
+            expected=(job["dev"], job["ino"], job["size"], job["mtime_ns"]), ocr_mode=job.get("ocr_mode"))
         jobs.finish(job["id"], owner, result=result)
     except JobCancelled:
         pass

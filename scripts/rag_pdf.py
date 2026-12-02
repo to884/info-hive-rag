@@ -266,7 +266,7 @@ def extract_pages(data: bytes, config: Config, cache: Path, progress=None, ocr_c
             ocr_source = None
             if needs_ocr:
                 if config.ocr_mode == "off":
-                    raise ValueError(f"{number} ページ目に OCR が必要です。ocr_mode を auto にしてください。")
+                    raise ValueError(f"{number} ページ目に OCR が必要です。この PDF を ocr_mode=auto か always で登録し直してください。")
                 found = store.load(number)
                 ocr_source = "adopted" if found and found.get("render") == UNKNOWN_RENDER else "stored"
                 if found is None:

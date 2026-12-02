@@ -155,6 +155,8 @@ class Engine:
             CREATE TABLE IF NOT EXISTS documents (
                 doc_id TEXT PRIMARY KEY, generation TEXT NOT NULL, title TEXT NOT NULL,
                 pages INTEGER, chunks INTEGER, fingerprint TEXT NOT NULL, ingested_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS pdf_ocr_modes (
+                doc_id TEXT PRIMARY KEY, mode TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS locations (
                 path TEXT PRIMARY KEY, doc_id TEXT NOT NULL, size INTEGER, mtime_ns INTEGER,
                 confirmed_at REAL NOT NULL, dev TEXT, ino TEXT);
@@ -171,6 +173,7 @@ class Engine:
         # 読み手と書き手が以前の台帳を同時に開いても、列の確認と追加を直列に行う。
         migrations = (
             ("documents", "review_version", "INTEGER NOT NULL DEFAULT 0"),
+            ("documents", "ocr_mode", "TEXT"),
             ("locations", "source", "TEXT"),
             ("jobs", "doc_id", "TEXT"),
             ("retired_documents", "rows_pending", "INTEGER NOT NULL DEFAULT 1"),
@@ -186,6 +189,15 @@ class Engine:
                 for table, name, definition in missing_columns():
                     connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
                 connection.commit()
+            # 旧ワーカーはこの列を書かない。文書を再登録しても、PDF ごとの方針で作った版を上書きさせない。
+            connection.execute("""
+                CREATE TRIGGER IF NOT EXISTS documents_require_ocr_mode
+                BEFORE INSERT ON documents
+                WHEN NEW.ocr_mode IS NULL AND EXISTS (SELECT 1 FROM pdf_ocr_modes WHERE doc_id=NEW.doc_id)
+                BEGIN
+                    SELECT RAISE(ABORT, 'この PDF は PDF ごとの OCR 方針に対応する rag で取り込んでください。');
+                END
+            """)
             yield connection
 
     def _table(self, folder: Path, create: bool = False):
@@ -599,13 +611,14 @@ class Engine:
 
     def ingest_pdf(self, wiki_root: str, source: str, source_page: str, title: str = "", progress=None,
                    before_publish=None, expected: tuple | None = None, expected_doc_id: str | None = None,
-                   allow_reset: bool = True) -> dict:
+                   allow_reset: bool = True, ocr_mode: str | None = None) -> dict:
         """PDF を取り込み、台帳の最新の確認の版を当てた索引を公開する。
 
         expected_doc_id を渡すと、読んだ PDF の SHA-256 がそれと違えば止まる（確認を当て直すときに、別の版の
         PDF を取り込まない）。allow_reset が偽なら、方針が変わった索引を空にせず、status が deferred の結果を返す
         （確認を当て直すジョブは、取り込み直しを起こさない）。
         """
+        self.config.validate_pdf_ocr_mode(ocr_mode)
         wiki = Path(wiki_root).expanduser().resolve()
         folder = self.config.workspace(str(wiki))
         path = self.config.pdf_path(source)
@@ -631,24 +644,34 @@ class Engine:
                 doc_id = hashlib.sha256(data).hexdigest()
                 if expected_doc_id is not None and doc_id != expected_doc_id:
                     raise ValueError("PDF の中身が、確認した版と違います。新しいジョブで取り込んでください。")
+                recorded = connection.execute("SELECT * FROM documents WHERE doc_id=?", (doc_id,)).fetchone()
+                override = ocr_mode
+                if override is None:
+                    preference = connection.execute("SELECT mode FROM pdf_ocr_modes WHERE doc_id=?", (doc_id,)).fetchone()
+                    override = preference["mode"] if preference else None
+                elif override == "inherit":
+                    override = None
+                extraction = self.config.with_ocr_mode(override)
                 # 台帳の最新の確認の版を当てる。版ごとに別の generation にする（ADR-0025）。
                 ledger = Ledger(folder)
                 review_version = ledger.version(doc_id)
-                generation = self.config.generation(doc_id, review_version)
+                generation = self.config.generation(doc_id, review_version, extraction.ocr_mode)
                 # 抽出の結果は wiki のあいだで共有する。使っているあいだは、ほかの取り込みの後始末で消させない。
                 held.enter_context(self._extraction_lock(doc_id))
                 if not stale and connection.execute('SELECT 1 FROM retired_documents WHERE doc_id=?', (doc_id,)).fetchone():
                     self._finish_retirements(folder, connection, only_doc_id=doc_id, keep_extraction=True)
-                cache = self.config.extraction_dir(doc_id)
+                cache = extraction.extraction_dir(doc_id)
                 try:
-                    self._adopt_legacy_extraction(folder, self._legacy_generations(folder, doc_id, stale), cache)
+                    if extraction is self.config:
+                        self._adopt_legacy_extraction(folder, self._legacy_generations(folder, doc_id, stale), cache)
                     markdown = cache / "document.md"
-                    existing = None if stale else connection.execute("SELECT * FROM documents WHERE doc_id=?", (doc_id,)).fetchone()
+                    existing = None if stale else recorded
                     previous_generation = existing["generation"] if existing else None
                     reviewed_markdown = (published_folder(folder, doc_id, generation) / "document.md") if review_version else None
-                    if existing and existing["review_version"] != review_version:
-                        # 台帳に、公開した版より新しい確認の結果がある。「同じ PDF と同じ指紋なら使い回す」の分岐を通らず作り直す
-                        title = title.strip() or existing["title"]
+                    mode_changed = existing is not None and (existing["ocr_mode"] or self.config.ocr_mode) != extraction.ocr_mode
+                    if existing and (existing["review_version"] != review_version or mode_changed):
+                        # OCR 方針か確認の版が変わった PDF は、公開している版を残したまま索引を作り直す。
+                        title = existing["title"] if mode_changed else title.strip() or existing["title"]
                         existing = None
                     if existing:
                         pages_count, chunks_count = existing["pages"], existing["chunks"]
@@ -658,21 +681,24 @@ class Engine:
                         if not markdown.exists():
                             # 索引にはあるが、今の抽出の設定の結果がない（抽出の版を上げた、結果を消したなど）。
                             # 索引は作り直さず、返す本文のために抽出だけをやり直す。
-                            self._write_markdown(markdown, self.extractor(data, self.config, cache, progress))
+                            self._write_markdown(markdown, self.extractor(data, extraction, cache, progress))
                     else:
                         skipped = False
                         if not stale:
                             connection.execute("INSERT OR IGNORE INTO jobs(generation,doc_id) VALUES (?,?)", (generation, doc_id))
                             connection.commit()
                         try:
-                            pages = self.extractor(data, self.config, cache, progress)
+                            pages = self.extractor(data, extraction, cache, progress)
                             title = title.strip() or path.stem
                             applied = apply_decisions(pages, ledger.decisions(doc_id, upto=review_version)) if review_version else pages
                             # 却下したページは索引に入れない（却下を書いた 1 行も入れない）
                             chunks = chunks_for([page for page in applied if page.get("reviewed") != "rejected"], title, self.config)
-                            if not chunks and previous_generation is None and not review_version:
-                                # 最初の取り込みのときだけ失敗にする。確認の結果で検索できる本文がなくなったときは、行が 0 の版を公開する
-                                raise ValueError("検索できるテキストがありません。取り込みは完了していません。")
+                            if not chunks:
+                                first_ingest = previous_generation is None and not review_version
+                                rejected = any(page.get("reviewed") == "rejected" for page in applied)
+                                # OCR 方針の切り替えで本文が空になった場合は、既に公開している索引を残す。
+                                if first_ingest or (mode_changed and not rejected):
+                                    raise ValueError("検索できるテキストがありません。取り込みは完了していません。")
                             pages_count, chunks_count = len(pages), len(chunks)
                             if not markdown.exists():
                                 self._write_markdown(markdown, pages)
@@ -724,6 +750,13 @@ class Engine:
                     current = os.stat(path)
                     if (stat_after.st_size, stat_after.st_mtime_ns) != (current.st_size, current.st_mtime_ns):
                         raise ValueError("処理中に PDF が変更されました。新しいジョブで取り込んでください。")
+                    report = page_report(data, extraction, cache)
+                    extracted_markdown = str(reviewed_markdown or markdown)
+                    if not skipped:
+                        # 以前のジョブ ID を持つ wiki ページからも、公開中の抽出本文とページ情報をまとめて読めるようにする。
+                        stored_report = {**report, "confidence": {"revision": report["confidence"]["revision"]}}
+                        write_json(published_folder(folder, doc_id, generation) / "extraction.json",
+                                   {"extracted_markdown": extracted_markdown, "page_report": stored_report})
                     if before_publish:
                         before_publish()
                     # この場所と、同じファイルの別名（ハードリンクなど）の場所が前に指していた文書は、古い版になる。
@@ -761,10 +794,15 @@ class Engine:
                     reviews = sorted(reviews)
                     # 新しい版の行をすべて書いたあとで、公開する generation と確認の版を切りかえる。前の版の途中経過も消す
                     connection.execute("""INSERT OR REPLACE INTO documents
-                        (doc_id,generation,title,pages,chunks,fingerprint,ingested_at,review_version)
-                        VALUES (?,?,?,?,?,?,?,?)""",
+                        (doc_id,generation,title,pages,chunks,fingerprint,ingested_at,review_version,ocr_mode)
+                        VALUES (?,?,?,?,?,?,?,?,?)""",
                                        (doc_id, generation, existing["title"] if existing else title,
-                                        pages_count, chunks_count, self.config.fingerprint, time.time(), review_version))
+                                        pages_count, chunks_count, self.config.fingerprint, time.time(), review_version,
+                                        extraction.ocr_mode))
+                    if ocr_mode == "inherit":
+                        connection.execute("DELETE FROM pdf_ocr_modes WHERE doc_id=?", (doc_id,))
+                    elif ocr_mode is not None:
+                        connection.execute("INSERT OR REPLACE INTO pdf_ocr_modes VALUES (?,?)", (doc_id, ocr_mode))
                     # 同じ文書のほかの版の途中経過を消す（途中で止まった、まだ公開していない版のものも）。前の式の行には
                     # 文書の列がないので、前に公開していた generation でも消す
                     connection.execute("DELETE FROM jobs WHERE doc_id=? AND generation!=?", (doc_id, generation))
@@ -829,18 +867,18 @@ class Engine:
                         cleanup_error = str(error)
                     return {"status": "unchanged" if skipped else "indexed", "document_id": doc_id,
                             "raw": path.as_posix(), "sha256": doc_id, "pages": pages_count, "chunks": chunks_count,
-                            "extracted_markdown": str(reviewed_markdown or markdown), "source_page": source_page,
+                            "extracted_markdown": extracted_markdown, "source_page": source_page,
                             "review": {"ledger_version": ledger.version(doc_id), "published_version": review_version},
                             "review_pages": reviews, "cleanup_error": cleanup_error, "index_reset": index_reset,
                             "indexes":json.loads((folder/'index-state.json').read_text(encoding='utf-8'))
                                 if (folder/'index-state.json').exists() else None,
                             # ページの情報と抽出の識別（ADR-0025）。一覧は Jobs.status が 200 個ずつに切って返す
-                            "page_report": page_report(data, self.config, cache),
+                            "page_report": report,
                             "extraction": text_layer_identity()}
                 except Exception as error:
                     # 失敗したときも、それまでに判定と抽出を済ませたページの情報を返す（ADR-0025）。
                     try:
-                        error.page_report = page_report(data, self.config, cache)
+                        error.page_report = page_report(data, extraction, cache)
                     except Exception:
                         pass
                     raise
