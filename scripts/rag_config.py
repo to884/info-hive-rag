@@ -305,3 +305,38 @@ class Config:
             if resolved == folder or resolved.is_relative_to(folder):
                 raise ValueError("rag の派生データやキャッシュの中の PDF は登録できません。")
         return resolved
+
+
+def configure_plan(current: Config, data_dir: str = "", embedding_model: str = "", retrieval: dict | None = None,
+                   ocr_mode: str | None = None, ocr_dpi: int | None = None) -> tuple[Config, dict]:
+    """明示した設定だけを変更し、保存前に検証と影響計算を行う。"""
+    model = embedding_model or current.model
+    values = {key: value for key, value in current.values.items() if key != "reference_roots"}
+    values["embedding_model"] = model
+    if model != current.model:
+        values.pop("embedding_revision", None)
+    if data_dir:
+        values["data_dir"] = data_dir
+    if retrieval is not None:
+        allowed = {"reranker", "rerank_limit", "min_rerank_score", "search_nprobes", "search_refine_factor"}
+        if set(retrieval) - allowed:
+            raise ValueError("retrieval に未対応の設定名があります。")
+        values.update(retrieval)
+    if ocr_mode is not None:
+        values["ocr_mode"] = ocr_mode
+    if ocr_dpi is not None:
+        values["ocr_dpi"] = ocr_dpi
+    checked = Config(values)
+    moved = checked.data_dir != current.data_dir
+    before_index, after_index = current.fingerprint, checked.fingerprint
+    before_extraction, after_extraction = current.extraction_key, checked.extraction_key
+    plan = {"config": str(checked.path), "before": current.values, "after": values,
+            "before_effective": current.snapshot(), "after_effective": checked.snapshot(),
+            "indexes": [before_index, after_index], "extractions": [before_extraction, after_extraction]}
+    return checked, {
+        "config": str(checked.path), "data_dir": str(checked.data_dir), "embedding_model": checked.model,
+        "ocr_mode": checked.ocr_mode, "ocr_dpi": checked.ocr_dpi,
+        "reingest_required": moved or before_index != after_index,
+        "extraction_changed": moved or before_extraction != after_extraction,
+        "plan_sha256": short_hash(plan, 64),
+    }
