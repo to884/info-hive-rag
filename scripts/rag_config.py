@@ -24,6 +24,7 @@ MODELS = {
     "cl-nagoya/ruri-v3-310m": 768,
 }
 DEFAULT_MODEL = "cl-nagoya/ruri-v3-130m"
+OCR_MODES = frozenset({"auto", "always", "off"})
 DEFAULT_REVISION = "e3114c6ee10dbab8b4b235fbc6dcf9dd4d5ac1a6"
 OCR_REVISION = "e57f7c6bd9cfb3de5f12f008e71ad2122bd44bfd"
 # ページの判定（文字化け、縦書き、スキャン）やテキストの取り出し方を変えたら上げる。抽出をやり直す（ADR-0014）。
@@ -149,7 +150,7 @@ class Config:
             raise ValueError("chunk_chars は 100〜1000、chunk_overlap はその半分未満にしてください。")
         if not 1 <= self.batch_size <= 128 or not 1 <= self.threads <= 256:
             raise ValueError("batch_size は 1〜128、cpu_threads は 1〜256 にしてください。")
-        if self.ocr_mode not in {"auto", "always", "off"} or not 72 <= self.ocr_dpi <= 300:
+        if self.ocr_mode not in OCR_MODES or not 72 <= self.ocr_dpi <= 300:
             raise ValueError("ocr_mode は auto / always / off、ocr_dpi は 72〜300 にしてください。")
         if self.reranker not in {"off", "xsmall-int8", "tiny-int8"} or not 1 <= self.rerank_limit <= 50:
             raise ValueError("reranker は off / xsmall-int8 / tiny-int8、rerank_limit は 1〜50 にしてください。")
@@ -165,6 +166,16 @@ class Config:
         return {**values, "data_dir": str(self.data_dir),
                 "embedding_model": self.model, "embedding_revision": self.revision,
                 "model_cache_dir": str(self.model_cache_dir), "uv_cache_dir": str(self.uv_cache_dir)}
+
+    @staticmethod
+    def validate_pdf_ocr_mode(mode: str | None) -> None:
+        if mode is not None and mode not in OCR_MODES and mode != "inherit":
+            raise ValueError("PDF の ocr_mode は auto / always / off / inherit にしてください。")
+
+    def with_ocr_mode(self, mode: str | None) -> Config:
+        if mode is None or mode == self.ocr_mode:
+            return self
+        return Config({**self.snapshot(), "ocr_mode": mode})
 
     def source_page(self, wiki: Path, source_page: str) -> str:
         page = (wiki / source_page).resolve()
@@ -235,15 +246,18 @@ class Config:
         """0.4.0 が wiki ごとに置いた抽出の結果（extract-v1）を、今の抽出の版の結果として使えるなら True。"""
         return EXTRACT_REVISION == LEGACY_EXTRACT_REVISION
 
-    def generation(self, doc_id: str, review_version: int = 0) -> str:
+    def generation(self, doc_id: str, review_version: int = 0, ocr_mode: str | None = None) -> str:
         """索引の行と埋め込みの途中経過の鍵。指紋（抽出の版を含む）が変われば変わるので、前の方針の途中経過を使い回さない。
 
         確認の結果を当てた版（review_version）も入れる（ADR-0025）。確認の版ごとに別の行と途中経過になり、前の版の
         途中経過を使い回さない。版が 0（確認の結果がない）のときは、今までと同じ値にする。
         """
+        identity = doc_id + self.fingerprint
+        if ocr_mode is not None and ocr_mode != self.ocr_mode:
+            identity += f":ocr-{ocr_mode}"
         if review_version:
-            return hashlib.sha256(f"{doc_id}{self.fingerprint}:review-{int(review_version)}".encode("ascii")).hexdigest()
-        return hashlib.sha256((doc_id + self.fingerprint).encode("ascii")).hexdigest()
+            identity += f":review-{int(review_version)}"
+        return hashlib.sha256(identity.encode("ascii")).hexdigest()
 
     @staticmethod
     def pdf_source(source: str) -> str:

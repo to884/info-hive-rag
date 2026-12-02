@@ -82,7 +82,7 @@ def configure(data_dir: str = "", embedding_model: str = "", retrieval: dict | N
               ocr_mode: str | None = None, ocr_dpi: int | None = None) -> dict:
     """派生データの保存先、埋め込みのモデル、検索の設定、OCR の設定（ocr_mode は auto / always / off、ocr_dpi は 72〜300）を、
     この PC の設定に保存する。指定しない項目は今の設定のまま。PDF は登録のときに絶対パスで渡す。
-    reingest_required が true なら取り込み済みの PDF の入れ直しが要り、extraction_changed が true なら入れ直しで OCR もやり直す。"""
+    reingest_required が true なら取り込み済みの PDF の入れ直しが要り、extraction_changed が true なら全体の抽出条件も変わった。"""
     global _engine, _jobs, _host, _config
     with _lock:
         if jobs().unfinished():
@@ -113,7 +113,7 @@ def configure(data_dir: str = "", embedding_model: str = "", retrieval: dict | N
         _engine, _jobs = None, Jobs(checked.data_dir)
         _host = WorkerHost(_jobs)
         _host.start()
-        # 指紋が変われば取り込み済みの PDF の入れ直しが要る。抽出の設定も変われば OCR もやり直す（ADR-0014）。
+        # 指紋が変われば取り込み済みの PDF の入れ直しが要る。OCR は新しい抽出条件に合う結果を再利用する。
         return {"config": str(config_path()), "data_dir": str(checked.data_dir), "embedding_model": checked.model,
                 "ocr_mode": checked.ocr_mode, "ocr_dpi": checked.ocr_dpi,
                 # 保存先を変えると、前の保存先の索引も抽出の結果も引き継がない。
@@ -122,21 +122,24 @@ def configure(data_dir: str = "", embedding_model: str = "", retrieval: dict | N
 
 
 @server.tool()
-def register_pdf(wiki_root: str, source: str, source_page: str, title: str = "") -> dict:
-    """wiki の PDF 取り込みを受け付け、永続ジョブを返す。source は利用者が指定した PDF の絶対パス。queued は索引化完了ではない。原本はコピーしない。"""
+def register_pdf(wiki_root: str, source: str, source_page: str, title: str = "", ocr_mode: str | None = None) -> dict:
+    """wiki の PDF 取り込みを受け付け、永続ジョブを返す。source は利用者が指定した PDF の絶対パス。
+    ocr_mode はこの wiki の同じ内容の PDF にだけ適用する（auto / always / off）。inherit で全体設定に戻す。
+    省略時はその PDF の指定を引き継ぐ。queued は索引化完了ではない。原本はコピーしない。"""
     with _lock:
-        return jobs().register(configuration(), wiki_root, source, source_page, title)
+        return jobs().register(configuration(), wiki_root, source, source_page, title, ocr_mode)
 
 
 @server.tool()
-def ingest_pdf(wiki_root: str, source: str, source_page: str, title: str = "") -> dict:
+def ingest_pdf(wiki_root: str, source: str, source_page: str, title: str = "", ocr_mode: str | None = None) -> dict:
     """register_pdf の互換名。ジョブを受け付けて返し、完了は job_status で確認する。"""
-    return register_pdf(wiki_root, source, source_page, title)
+    return register_pdf(wiki_root, source, source_page, title, ocr_mode)
 
 
 @server.tool()
 async def job_status(wiki_root: str, job_id: str, wait_seconds: int = 0, page_report_from: int = 0) -> dict:
     """進捗と完了時の抽出 Markdown を返す。wait_seconds=1〜30 で完了を短時間待てる。
+    同じ内容の PDF の OCR 方針が後から変わった場合、完了した以前のジョブも公開中の本文とページの情報を返す。
     result.page_report は、判定ごとのページ、確かめるべきページ、OCR したページ、OCR の結果が空のページを、
     続いた番号の範囲で返す（失敗したジョブでも、それまでのページの分を返す）。範囲の数が 200 を超える一覧は
     next に位置が入るので、page_report_from にその位置を渡して続きを取る。"""
@@ -215,7 +218,7 @@ async def search(wiki_root: str, query: str, limit: int = 10) -> dict:
 
 @server.tool()
 def status(wiki_root: str) -> dict:
-    """取り込み済みの件数と、中断・失敗した処理を確認する。settings に今の OCR の設定（ocr_mode、ocr_dpi）を返す。"""
+    """取り込み済みの件数と、中断・失敗した処理を確認する。settings に全体の OCR 設定（ocr_mode、ocr_dpi）を返す。"""
     result = engine().status(wiki_root)
     current = configuration()
     result["settings"] = {"ocr_mode": current.ocr_mode, "ocr_dpi": current.ocr_dpi,

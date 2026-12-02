@@ -53,9 +53,18 @@ class Jobs:
             columns = {row[1] for row in db.execute("PRAGMA table_info(ingest_jobs)")}
             for name, declaration in (("kind", "TEXT NOT NULL DEFAULT 'ingest'"), ("doc_id", "TEXT"),
                                       ("rerun", "INTEGER NOT NULL DEFAULT 0"), ("review_version", "INTEGER"),
-                                      ("queued_at", "REAL")):
+                                      ("queued_at", "REAL"), ("ocr_mode", "TEXT")):
                 if name not in columns:
                     db.execute(f"ALTER TABLE ingest_jobs ADD COLUMN {name} {declaration}")
+            # 旧版から失敗したジョブを再試行しても、旧ワーカーの待ち行列に戻さない。
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS ingest_jobs_keep_ocr_queue
+                AFTER UPDATE OF status ON ingest_jobs
+                WHEN NEW.ocr_mode IS NOT NULL AND NEW.status IN ('queued','paused')
+                BEGIN
+                    UPDATE ingest_jobs SET status='ocr_' || NEW.status WHERE id=NEW.id;
+                END
+            """)
 
     @contextmanager
     def connect(self):
@@ -66,7 +75,9 @@ class Jobs:
             with db:
                 yield db
 
-    def register(self, config: Config, wiki_root: str, source: str, source_page: str, title: str = "") -> dict:
+    def register(self, config: Config, wiki_root: str, source: str, source_page: str, title: str = "",
+                 ocr_mode: str | None = None) -> dict:
+        config.validate_pdf_ocr_mode(ocr_mode)
         wiki = Path(wiki_root).expanduser().resolve()
         config.workspace(str(wiki))
         path = config.pdf_path(source)
@@ -74,6 +85,8 @@ class Jobs:
         stat = os.stat(path)
         key = [os.path.normcase(str(wiki)), str(path), stat.st_size, stat.st_mtime_ns,
                config.fingerprint, page, title.strip()]
+        if ocr_mode is not None:
+            key.append(ocr_mode)
         request_key = hashlib.sha256(json.dumps(key, ensure_ascii=False).encode("utf-8")).hexdigest()
         now = time.time()
         with self.connect() as db:
@@ -81,16 +94,18 @@ class Jobs:
             # 同じ登録が受け付け済みか処理中なら、そのジョブを返す。完了、失敗、キャンセルしかなければ
             # 新しいジョブにする。大きさと更新時刻を変えずに中身を差し替えた PDF も読み直すため（ADR-0013）。
             row = db.execute("""SELECT id FROM ingest_jobs WHERE request_key=?
-                AND status IN ('queued','running','paused') ORDER BY created_at DESC LIMIT 1""", (request_key,)).fetchone()
+                AND status IN ('queued','running','paused','ocr_queued','ocr_running','ocr_paused')
+                ORDER BY created_at DESC LIMIT 1""", (request_key,)).fetchone()
             if row:
                 identity = row[0]
             else:
                 identity = uuid.uuid4().hex
                 db.execute("""INSERT INTO ingest_jobs
-                    (id,wiki,source,source_page,title,size,mtime_ns,config,created_at,updated_at,request_key,dev,ino)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (id,wiki,source,source_page,title,size,mtime_ns,config,created_at,updated_at,request_key,dev,ino,ocr_mode,status)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (identity, str(wiki), config.pdf_source(source), page, title.strip(), stat.st_size, stat.st_mtime_ns,
-                     json.dumps(config.snapshot(), ensure_ascii=False), now, now, request_key, str(stat.st_dev), str(stat.st_ino)))
+                     json.dumps(config.snapshot(), ensure_ascii=False), now, now, request_key, str(stat.st_dev), str(stat.st_ino),
+                     ocr_mode, "ocr_queued" if ocr_mode is not None else "queued"))
         return self.status(str(wiki), identity)
 
     def register_rebuild(self, config: Config, wiki_root: str, doc_id: str, version: int) -> dict | None:
@@ -151,6 +166,8 @@ class Jobs:
         if row is None:
             raise ValueError("この wiki に指定のジョブがありません。")
         result = dict(row)
+        # OCR 方針を指定したジョブの状態は旧ワーカーが取れないよう区別し、MCP では既存の状態名で返す。
+        result["status"] = result["status"].removeprefix("ocr_")
         job_config = json.loads(result["config"])
         result.pop("config")
         result.pop("rerun", None)
@@ -166,12 +183,13 @@ class Jobs:
             if threshold is None:
                 threshold = Config(job_config).ocr_confidence_threshold
             report = self._with_review(report, job_config, wiki, result["result"].get("sha256") or result.get("doc_id"),
-                                       threshold)
+                                       threshold, use_published_extraction=result["status"] == "completed")
             result["result"]["page_report"] = render_page_report(report, page_report_from)
             review = report.get("review", {})
             if review.get("extracted_markdown"):
-                # 確認を当てた本文は、公開している版のものを返す（前の版の本文は、次の版を公開したときに消える）
+                # PDF の OCR 方針や確認が変わったあとは、公開している版の本文を返す。
                 result["result"]["extracted_markdown"] = review["extracted_markdown"]
+                result["result"]["extraction"] = report.get("extraction", result["result"].get("extraction"))
             if review.get("indexed"):
                 # 本文に付ける確認の版も、公開している版の値にする
                 result["result"]["review"] = {"ledger_version": review["ledger_version"],
@@ -179,7 +197,8 @@ class Jobs:
         return result
 
     @staticmethod
-    def _with_review(report: dict, job_config: dict, wiki: str, doc_id: str | None, threshold: float) -> dict:
+    def _with_review(report: dict, job_config: dict, wiki: str, doc_id: str | None, threshold: float, *,
+                     use_published_extraction: bool = False) -> dict:
         """page_report に、印の付いた行があるページと確認の状態を足す（ADR-0025 の「状態の表示」）。"""
         from rag_config import OCR_CONFIDENCE_THRESHOLD_CALIBRATED
         from rag_ocr_flags import OCR_FLAG_REVISION
@@ -191,6 +210,7 @@ class Jobs:
         # ジョブの記録の確信度だけを使い、確認の状態は返さない
         summary = {int(page): entry for page, entry in confidence.get("pages", {}).items()}
         published_version, ledger_version, ledger_decisions, published_decisions, published = 0, 0, {}, {}, None
+        extraction = None
         if doc_id:
             folder = Config(job_config).workspace(wiki)
             # 公開している generation を読んでから要約を読むあいだに、次の版の公開と前の版の後始末が入ると、要約が消える。
@@ -198,11 +218,22 @@ class Jobs:
             # 変わったあとに、古くなった確認を当たっていると誤って示すため）
             published, loaded = None, None
             for _ in range(5):
+                extraction = None
                 published = published_documents(folder).get(doc_id)
                 if not published:
                     break
                 loaded = load_summary(folder, doc_id, published["generation"])
-                if loaded is not None or published_documents(folder).get(doc_id) == published:
+                mode = published["ocr_mode"]
+                switched = use_published_extraction and mode is not None and mode != report.get("ocr", {}).get("mode")
+                if switched:
+                    path = published_folder(folder, doc_id, published["generation"]) / "extraction.json"
+                    try:
+                        extraction = json.loads(path.read_text(encoding="utf-8"))
+                    except FileNotFoundError:
+                        pass
+                if (loaded is not None and not switched) or published_documents(folder).get(doc_id) == published:
+                    if switched and extraction is None:
+                        published = None  # 公開中の本文を読めなければ、以前の本文に別の版の確認を合わせない。
                     break
             snapshot = Ledger(folder).state(doc_id, published["review_version"] if published else 0)
             ledger_version = snapshot["version"]
@@ -210,13 +241,17 @@ class Jobs:
                 published_version = published["review_version"]
                 summary = loaded if loaded is not None else {}  # 要約がない版では、確認の状態を返さない
                 ledger_decisions, published_decisions = snapshot["latest"], snapshot["published"]
+        if extraction is not None:
+            report = extraction["page_report"]
+            confidence = report.get("confidence") or {}
         lists = dict(report["lists"])
         for name, numbers in review_lists(summary, ledger_decisions, published_decisions, threshold).items():
             lists[name] = {"count": len(numbers), "ranges": page_ranges(numbers)}
-        markdown = None
+        markdown = extraction["extracted_markdown"] if extraction is not None else None
         if published:
             reviewed = published_folder(folder, doc_id, published["generation"]) / "document.md"
-            markdown = str(reviewed) if published_version and reviewed.exists() else None
+            if published_version and reviewed.exists():
+                markdown = str(reviewed)
         return {**report, "lists": lists,
                 "review": {"ledger_version": ledger_version, "published_version": published_version,
                            "indexed": bool(published),
@@ -253,14 +288,16 @@ class Jobs:
     def unfinished(self) -> bool:
         with self.connect() as db:
             # 失敗したジョブは明示的な再試行でしか動かないので、設定の変更を塞がない（ADR-0013）。
-            ingest = db.execute("SELECT 1 FROM ingest_jobs WHERE status IN ('queued','running','paused') LIMIT 1").fetchone()
+            ingest = db.execute("""SELECT 1 FROM ingest_jobs
+                WHERE status IN ('queued','running','paused','ocr_queued','ocr_running','ocr_paused') LIMIT 1""").fetchone()
             search = db.execute("SELECT 1 FROM search_requests WHERE status IN ('queued','running') AND updated_at>? LIMIT 1", (time.time() - 5,)).fetchone()
             return bool(ingest or search)
 
     def recover(self):
         # ワーカーの排他ロックを取得した実行者だけが呼ぶ。
         with self.connect() as db:
-            db.execute("UPDATE ingest_jobs SET status='paused',phase='再開待ち',owner=NULL,updated_at=? WHERE status='running'", (time.time(),))
+            db.execute("""UPDATE ingest_jobs SET status='paused',phase='再開待ち',owner=NULL,updated_at=?
+                WHERE status IN ('running','ocr_running')""", (time.time(),))
             db.execute("UPDATE search_requests SET status='queued' WHERE status='running'")
 
     def request_search(self, config: Config, wiki_root: str, query: str, limit: int) -> str:
@@ -306,18 +343,18 @@ class Jobs:
             db.execute("BEGIN IMMEDIATE")
             # 待ちに入った順に取る。rerun と再試行で待ちに戻ったジョブは、戻った時点で列の最後に並ぶ（同じ文書に確認が
             # 続いても、ほかの文書の作り直しと取り込みを追い越し続けない。ADR-0025）
-            row = db.execute("""SELECT * FROM ingest_jobs WHERE status IN ('queued','paused')
+            row = db.execute("""SELECT * FROM ingest_jobs WHERE status IN ('queued','paused','ocr_queued','ocr_paused')
                 ORDER BY COALESCE(queued_at, created_at), created_at LIMIT 1""").fetchone()
             if row is None:
                 return None
-            db.execute("UPDATE ingest_jobs SET status='running',phase='開始',owner=?,attempts=attempts+1,error=NULL,updated_at=? WHERE id=?",
-                       (owner, time.time(), row["id"]))
+            db.execute("UPDATE ingest_jobs SET status=?,phase='開始',owner=?,attempts=attempts+1,error=NULL,updated_at=? WHERE id=?",
+                       ("ocr_running" if row["ocr_mode"] is not None else "running", owner, time.time(), row["id"]))
             return dict(row)
 
     def progress(self, identity: str, owner: str, phase: str, completed: int, total: int):
         with self.connect() as db:
             changed = db.execute("""UPDATE ingest_jobs SET phase=?,completed=?,total=?,updated_at=?
-                WHERE id=? AND owner=? AND status='running'""",
+                WHERE id=? AND owner=? AND status IN ('running','ocr_running')""",
                 (phase, completed, total, time.time(), identity, owner)).rowcount
         if not changed:
             raise JobCancelled()
@@ -325,7 +362,8 @@ class Jobs:
     def begin_publication(self, identity: str, owner: str):
         # 公開開始後はキャンセルを受理しない。台帳の切り替えとキャンセルの競合を防ぐ。
         with self.connect() as db:
-            changed = db.execute("UPDATE ingest_jobs SET phase='索引の公開',publication_started=1,updated_at=? WHERE id=? AND owner=? AND status='running'",
+            changed = db.execute("""UPDATE ingest_jobs SET phase='索引の公開',publication_started=1,updated_at=?
+                WHERE id=? AND owner=? AND status IN ('running','ocr_running')""",
                                  (time.time(), identity, owner)).rowcount
         if not changed:
             raise JobCancelled()
@@ -354,20 +392,22 @@ class Jobs:
                 return
             failed = error is not None  # 空の文字列も失敗として扱う（メッセージのない例外など）
             db.execute("""UPDATE ingest_jobs SET status=?,phase=?,result=?,error=?,owner=NULL,updated_at=?
-                WHERE id=? AND owner=? AND status='running'""",
+                WHERE id=? AND owner=? AND status IN ('running','ocr_running')""",
                 ("failed" if failed else "completed", "失敗" if failed else "完了",
                  json.dumps(result, ensure_ascii=False) if result is not None else None,
                  error, time.time(), identity, owner))
 
     def pause(self, owner: str):
         with self.connect() as db:
-            db.execute("UPDATE ingest_jobs SET status='paused',owner=NULL,updated_at=? WHERE owner=? AND status='running'", (time.time(), owner))
+            db.execute("""UPDATE ingest_jobs SET status='paused',owner=NULL,updated_at=?
+                WHERE owner=? AND status IN ('running','ocr_running')""", (time.time(), owner))
 
     def cancel(self, wiki_root: str, job_id: str) -> dict:
         current = self.status(wiki_root, job_id)
         with self.connect() as db:
             changed = db.execute("""UPDATE ingest_jobs SET status='cancelled',phase='キャンセル',updated_at=?
-                WHERE id=? AND status IN ('queued','paused','running','failed') AND publication_started=0""",
+                WHERE id=? AND status IN ('queued','paused','running','ocr_queued','ocr_paused','ocr_running','failed')
+                AND publication_started=0""",
                 (time.time(), job_id)).rowcount
         return {**self.status(current["wiki"], job_id), "cancellation_accepted": bool(changed)}
 
