@@ -313,13 +313,15 @@ class Engine:
         except OSError:
             return False
 
-    def _reingest(self, folder: Path, connection) -> list[dict]:
+    def _reingest(self, folder: Path, connection, *, stale: bool | None = None) -> list[dict]:
         """取り込み直すべき文書。方針が変わった索引の文書と、空にする前に残した一覧のうち、まだ取り込み直していない場所。
         同じ内容を 2 か所で登録していれば、片方を取り込み直しても、もう片方が残る。台帳に載っている場所と、消えたと言える
         場所（_gone）は外す。場所が残らない文書は外す。"""
         pending = self._previous_documents(folder)
         current = self._catalog_documents(connection)
-        if self._stale_policy(folder):
+        if stale is None:
+            stale = bool(self._stale_policy(folder))
+        if stale:
             return list(self._merge_documents(pending, current).values())
         placed = {place for item in current.values() for place in item["paths"]}
         result = []
@@ -1004,7 +1006,7 @@ class Engine:
         folder = self.config.workspace(wiki_root)
         if not (folder / "catalog.sqlite").exists():
             return {"documents": 0, "chunks": 0, "jobs": [], "data_dir": str(folder),
-                    "reingest_required": False, "reingest": [],
+                    "reingest_required": False, "reingest": [], "search_blocked": False,
                     "review": {"pending_pages": 0, "awaiting_publish_pages": 0, "documents": [],
                                "threshold": self.config.ocr_confidence_threshold}}
         with self._catalog(folder) as connection:
@@ -1012,11 +1014,13 @@ class Engine:
             jobs = [dict(row) for row in connection.execute("SELECT generation,completed,status,error FROM jobs WHERE status != 'complete'")]
             index_state=folder/'index-state.json'
             # 設定が変わった索引の文書と、空にしたあとまだ取り込み直していない文書（ADR-0014）。
-            reingest = self._reingest(folder, connection)
+            search_blocked = bool(self._stale_policy(folder))
+            reingest = self._reingest(folder, connection, stale=search_blocked)
             documents = {row["doc_id"]: dict(row) for row in connection.execute("SELECT * FROM documents")}
             return {"documents": counts[0], "chunks": counts[1], "jobs": jobs, "data_dir": str(folder),
                     "indexes":json.loads(index_state.read_text(encoding='utf-8')) if index_state.exists() else None,
                     "reingest_required": bool(reingest), "reingest": reingest,
+                    "search_blocked": search_blocked,
                     "review": self._review_status(folder, documents)}
 
     def _review_status(self, folder: Path, documents: dict) -> dict:
