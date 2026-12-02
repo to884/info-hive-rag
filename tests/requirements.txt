@@ -1,0 +1,18 @@
+# rag_server.py の依存と、合成 PDF を作る試験用の依存。
+torch==2.8.0+cpu
+sentence-transformers==5.7.0
+transformers==5.22.1
+numpy==2.5.4
+mcp==1.30.0
+lancedb==0.29.2
+pypdfium2==5.15.2
+pdfminer.six==20260107
+sudachipy>=0.6,<0.8
+sudachidict-core
+pyyaml>=6,<7
+filelock>=3,<5
+psutil>=7,<8
+pillow>=11,<14
+onnxruntime==1.31.1
+reportlab==4.4.4
+pypdf==6.1.3

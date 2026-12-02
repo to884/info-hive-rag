@@ -1,0 +1,65 @@
+name: RAG checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rag-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+  UV_INDEX: https://download.pytorch.org/whl/cpu
+  UV_INDEX_STRATEGY: unsafe-best-match
+
+defaults:
+  run:
+    working-directory: info-hive-rag
+
+jobs:
+  unit:
+    name: RAG の単体試験
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: info-hive-rag
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: ジョブ、索引、PDF 抽出、設定、OCR の確認を検査する
+        run: >-
+          uv run --python 3.12 --with-requirements tests/requirements.txt
+          python -X utf8 -B -m unittest discover -s tests -p 'test_*.py' -v
+
+  compatibility:
+    name: Wiki と旧版 RAG の互換試験
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: info-hive-rag
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/checkout@v4
+        with:
+          repository: to884/info-hive-wiki
+          # 互換試験の基準にした Wiki 0.57.0。
+          ref: e7805e53c57d2885d9498ebed7fcabf7c74bba47
+          path: info-hive-wiki
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Wiki の PDF 判定と旧版 RAG の応答を検査する
+        run: >-
+          uv run --python 3.12 --with-requirements tests/requirements.txt
+          python -X utf8 -B -m unittest discover -s tests/compat -p 'test_*.py' -v
