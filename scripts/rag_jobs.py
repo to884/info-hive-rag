@@ -203,12 +203,14 @@ class Jobs:
         from rag_config import OCR_CONFIDENCE_THRESHOLD_CALIBRATED
         from rag_ocr_flags import OCR_FLAG_REVISION
         from rag_pdf_layer import page_ranges
-        from rag_review import Ledger, load_summary, published_documents, published_folder, review_lists
+        from rag_review import (Ledger, document_ocr_confidence, load_summary, published_documents,
+                                published_folder, review_lists)
         confidence = report.get("confidence") or {}
         # 確認の状態は、ジョブを保存したときの記録ではなく、その wiki で今公開している版の要約から作る
         # （OCR をやり直して本文が変わったあとも、公開している版の状態を返す）。文書がその wiki の索引になければ、
         # ジョブの記録の確信度だけを使い、確認の状態は返さない
-        summary = {int(page): entry for page, entry in confidence.get("pages", {}).items()}
+        job_summary = {int(page): entry for page, entry in confidence.get("pages", {}).items()}
+        summary = job_summary
         published_version, ledger_version, ledger_decisions, published_decisions, published = 0, 0, {}, {}, None
         extraction = None
         if doc_id:
@@ -252,12 +254,23 @@ class Jobs:
             reviewed = published_folder(folder, doc_id, published["generation"]) / "document.md"
             if published_version and reviewed.exists():
                 markdown = str(reviewed)
+        # 同じ OCR 方針でも、解像度などが変わると別の抽出になる。ジョブのページ一覧に公開版を合わせるときは、
+        # OCR ページごとの本文と信頼度が同じことを確かめる。公開版のページ一覧を読めた場合はその要約を使う。
+        confidence_pages = summary
+        if published and extraction is None:
+            fields = ("ocr_sha256", "confidence_min", "confidence_revision")
+            confidence_pages = {
+                n: entry for n, entry in summary.items() if n in job_summary and
+                all(entry.get(field) == job_summary[n].get(field) for field in fields)
+            }
+        document_min = document_ocr_confidence(report, confidence_pages) if use_published_extraction else None
         return {**report, "lists": lists,
                 "review": {"ledger_version": ledger_version, "published_version": published_version,
                            "indexed": bool(published),
                            # 確認を当てた本文（公開している版）。確認の結果がなければ None（ジョブの extracted_markdown を読む）
                            "extracted_markdown": markdown},
                 "confidence": {"revision": confidence.get("revision"), "threshold": threshold,
+                               "document_min": document_min,
                                "threshold_calibrated": OCR_CONFIDENCE_THRESHOLD_CALIBRATED,
                                # 行の印の決め方の版（ADR-0025 の「行の印」）。確認が要るページは、印の付いた行で決まる
                                "flag_revision": OCR_FLAG_REVISION}}

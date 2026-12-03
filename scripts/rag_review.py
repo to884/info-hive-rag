@@ -230,6 +230,29 @@ def confidence_summary(pages: list[dict]) -> dict:
                       for page in pages if page.get("ocr")}}
 
 
+def document_ocr_confidence(report: dict, summary: dict[int, dict]) -> str | None:
+    """完了した抽出の OCR ページすべての最小値を小数 2 桁で返す。"""
+    from decimal import Decimal, ROUND_HALF_UP
+
+    from rag_config import OCR_CONFIDENCE_REVISION
+
+    count = report["lists"].get("ocr", {}).get("count", 0)
+    if not report.get("complete") or not count or count != len(summary):
+        return None
+    values = []
+    for entry in summary.values():
+        value = entry.get("confidence_min")
+        if (entry.get("confidence_revision") != OCR_CONFIDENCE_REVISION
+                or type(value) not in (int, float) or not 0 <= value <= 1):
+            return None
+        values.append(value)
+    minimum = min(values)
+    # 検出行がないページは行の最小値の計算上 1.0 を持つ。全 OCR ページがその場合、認識器の測定値はない。
+    if minimum == 1 and report["lists"].get("ocr_empty", {}).get("count") == count:
+        return None
+    return str(Decimal(str(max(0, minimum))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
 def published_folder(folder: Path, doc_id: str, generation: str) -> Path:
     """公開する版の成果物（確認を当てた本文と確信度の要約）の置き場所。公開の識別（generation）ごとに分け、
     公開の前に書いても、公開している版の成果物を上書きしない。"""
