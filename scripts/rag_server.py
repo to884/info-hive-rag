@@ -157,7 +157,8 @@ async def job_status(wiki_root: str, job_id: str, wait_seconds: int = 0, page_re
     同じ内容の PDF の OCR 方針が後から変わった場合、完了した以前のジョブも公開中の本文とページの情報を返す。
     result.page_report は、判定ごとのページ、確かめるべきページ、OCR したページ、OCR の結果が空のページを、
     続いた番号の範囲で返す（失敗したジョブでも、それまでのページの分を返す）。範囲の数が 200 を超える一覧は
-    next に位置が入るので、page_report_from にその位置を渡して続きを取る。"""
+    next に位置が入るので、page_report_from にその位置を渡して続きを取る。
+    confidence.document_min は、完了時の OCR 信頼度の最小値（小数 2 桁の文字列）。OCR を使わないか、不明なら null。"""
     if not 0 <= wait_seconds <= 30:
         raise ValueError("wait_seconds は 0〜30 にしてください。")
     if page_report_from < 0:
